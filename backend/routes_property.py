@@ -8,7 +8,7 @@ from .auth import assert_property_access, current_user, require_role, visible_pr
 from .db import get_conn, insert, row, rows, update
 from .finance import analyze, default_expenses, property_statement
 from .routes_core import _create_user
-from .util import need, one_of, pick
+from .util import need, one_of, pick, tax_view
 
 router = APIRouter(prefix="/api")
 realtor = require_role("realtor")
@@ -16,7 +16,7 @@ owner_side = require_role("realtor", "investor")
 
 PROP_FIELDS = ["name", "address", "city", "state", "zip", "property_type", "year_built", "sqft", "purchase_price",
                "purchase_date", "current_value", "loan_balance", "mortgage_payment", "status", "investor_id",
-               "image_url", "notes"]
+               "image_url", "notes", "community_id"]
 
 
 def _full_property(conn, p: dict, user: dict) -> dict:
@@ -36,7 +36,8 @@ def _full_property(conn, p: dict, user: dict) -> dict:
         # Renters only see their own unit and lease; owner financials stay private.
         mine = {l["unit_id"] for l in leases if l["renter_id"] == user["id"]}
         units = [u for u in units if u["id"] in mine]
-        return {k: p[k] for k in ("id", "name", "address", "city", "state", "zip", "property_type", "image_url")} | {
+        return {k: p.get(k) for k in ("id", "name", "address", "city", "state", "zip", "property_type", "image_url",
+                                      "community_id", "community_name")} | {
             "units": units}
     p["units"] = units
     p["leases"] = leases
@@ -45,7 +46,7 @@ def _full_property(conn, p: dict, user: dict) -> dict:
                                              and e["value_type"] == "usd"), 2)
     p["investor"] = None
     if p["investor_id"]:
-        inv = row(conn, "SELECT * FROM investors WHERE id = ?", (p["investor_id"],))
+        inv = tax_view(row(conn, "SELECT * FROM investors WHERE id = ?", (p["investor_id"],)))
         inv["members"] = rows(conn, """SELECT u.id, u.name, u.email, m.ownership_pct, m.title FROM investor_members m
                                        JOIN users u ON u.id = m.user_id WHERE m.investor_id = ?""", (inv["id"],))
         for m in inv["members"]:
@@ -60,8 +61,9 @@ def _full_property(conn, p: dict, user: dict) -> dict:
 def list_properties(user=Depends(current_user)):
     with get_conn() as conn:
         ids = visible_property_ids(conn, user)
-        props = rows(conn, """SELECT p.*, i.name AS investor_name, i.kind AS investor_kind FROM properties p
-                              LEFT JOIN investors i ON i.id = p.investor_id ORDER BY p.status, p.name""")
+        props = rows(conn, """SELECT p.*, i.name AS investor_name, i.kind AS investor_kind, c.name AS community_name
+                              FROM properties p LEFT JOIN investors i ON i.id = p.investor_id
+                              LEFT JOIN communities c ON c.id = p.community_id ORDER BY p.status, p.name""")
         if ids is not None:
             props = [p for p in props if p["id"] in ids]
         out = []
@@ -78,8 +80,9 @@ def list_properties(user=Depends(current_user)):
 def get_property(pid: int, user=Depends(current_user)):
     with get_conn() as conn:
         assert_property_access(conn, user, pid)
-        p = row(conn, """SELECT p.*, i.name AS investor_name FROM properties p
-                         LEFT JOIN investors i ON i.id = p.investor_id WHERE p.id = ?""", (pid,))
+        p = row(conn, """SELECT p.*, i.name AS investor_name, c.name AS community_name FROM properties p
+                         LEFT JOIN investors i ON i.id = p.investor_id LEFT JOIN communities c ON c.id = p.community_id
+                         WHERE p.id = ?""", (pid,))
         if not p:
             raise HTTPException(404, "Property not found")
         return _full_property(conn, p, user)
@@ -107,8 +110,9 @@ def edit_property(pid: int, body: dict = Body(...), user=Depends(realtor)):
     data = pick(body, PROP_FIELDS)
     if "status" in data:
         one_of(data["status"], ["prospect", "active", "sold"], "status")
-    if "investor_id" in data and data["investor_id"] in ("", 0):
-        data["investor_id"] = None
+    for k in ("investor_id", "community_id"):
+        if k in data and data[k] in ("", 0):
+            data[k] = None
     with get_conn() as conn:
         update(conn, "properties", pid, data)
     return get_property(pid, user)

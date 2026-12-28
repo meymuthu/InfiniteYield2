@@ -1,9 +1,10 @@
-"""Bills (charges & payments) and maintenance requests."""
+"""Bills (charges & payments), bills to investors, public pay links, and maintenance requests."""
+import secrets
 from datetime import date, datetime
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
-from .auth import assert_property_access, current_user, require_role, visible_property_ids
+from .auth import assert_property_access, current_user, investor_ids_for, require_role, visible_property_ids
 from .db import get_conn, insert, row, rows, update
 from .util import need, one_of, pick
 
@@ -106,15 +107,7 @@ def pay_charge(cid: int, body: dict = Body(default={}), user=Depends(current_use
         raise HTTPException(403, "Investors cannot record payments")
     with get_conn() as conn:
         c = _charge_for(conn, user, cid)
-        if c["status"] in ("paid", "void"):
-            raise HTTPException(409, "This bill is already settled")
-        amt = round(float(body.get("amount") or c["balance"]), 2)
-        if amt <= 0 or amt > c["balance"] + 0.001:
-            raise HTTPException(422, f"Pay between $0.01 and ${c['balance']:,.2f}")
-        insert(conn, "payments", {"charge_id": cid, "amount": amt, "method": body.get("method", "ach"),
-                                  "paid_by": user["id"], "reference": body.get("reference")})
-        status = "paid" if amt >= c["balance"] - 0.001 else "partial"
-        update(conn, "charges", cid, {"status": status})
+        _record_payment(conn, "payments", "charges", c, body, user["id"])
         return _charge_for(conn, user, cid)
 
 
@@ -138,6 +131,175 @@ def list_payments(user=Depends(current_user)):
             out.append({**p, "description": c["description"] or c["kind"], "property_name": c["property_name"],
                         "unit_name": c["unit_name"], "renter_name": c["renter_name"]})
     return out
+
+
+def _new_token():
+    return secrets.token_urlsafe(12)
+
+
+@router.post("/charges/{cid}/pay-link")
+def charge_pay_link(cid: int, user=Depends(realtor)):
+    """Create (once) the shareable link a renter can pay this bill from without signing in."""
+    with get_conn() as conn:
+        c = _charge_for(conn, user, cid)
+        if c["status"] == "void":
+            raise HTTPException(409, "This bill is void")
+        token = c["pay_token"] or _new_token()
+        if not c["pay_token"]:
+            update(conn, "charges", cid, {"pay_token": token})
+    return {"token": token}
+
+
+# ---------------------------------------------------------------- bills to investors
+INV_CHARGE_KINDS = ["management_fee", "leasing_fee", "repair", "capex", "hoa", "property_tax", "insurance", "utility",
+                    "reserve", "capital_call", "other"]
+INV_CHARGE_SQL = """SELECT c.*, i.name AS investor_name, i.kind AS investor_kind, p.name AS property_name,
+                           (SELECT COALESCE(SUM(amount),0) FROM investor_payments WHERE charge_id = c.id) AS paid
+                    FROM investor_charges c JOIN investors i ON i.id = c.investor_id
+                    LEFT JOIN properties p ON p.id = c.property_id"""
+
+
+def _scoped_inv_charges(conn, user, where="1=1", params=()):
+    out = rows(conn, f"{INV_CHARGE_SQL} WHERE {where} ORDER BY c.due_date DESC, c.id DESC", params)
+    if user["role"] == "investor":
+        mine = set(investor_ids_for(conn, user["id"]))
+        out = [c for c in out if c["investor_id"] in mine]
+    elif user["role"] != "realtor":
+        out = []
+    today = date.today().isoformat()
+    for c in out:
+        c["balance"] = round(c["amount"] - c["paid"], 2)
+        c["overdue"] = c["status"] in ("due", "partial") and c["due_date"] < today
+    return out
+
+
+def _inv_charge_for(conn, user, cid):
+    found = _scoped_inv_charges(conn, user, "c.id = ?", (cid,))
+    if not found:
+        raise HTTPException(404, "Bill not found")
+    return found[0]
+
+
+@router.get("/investor-charges")
+def list_investor_charges(investor_id: int | None = None, user=Depends(require_role("realtor", "investor"))):
+    with get_conn() as conn:
+        out = _scoped_inv_charges(conn, user)
+    return [c for c in out if c["investor_id"] == investor_id] if investor_id else out
+
+
+@router.post("/investor-charges")
+def create_investor_charge(body: dict = Body(...), user=Depends(realtor)):
+    """amount_type 'usd' = dollars, 'pct' = percent of the property's scheduled monthly rent (needs property_id)."""
+    need(body, "investor_id", "amount", "due_date")
+    one_of(body.get("kind", "other"), INV_CHARGE_KINDS, "kind")
+    amount_type = one_of(body.get("amount_type", "usd"), ["usd", "pct"], "amount_type")
+    with get_conn() as conn:
+        if not row(conn, "SELECT id FROM investors WHERE id = ?", (body["investor_id"],)):
+            raise HTTPException(404, "Investor not found")
+        pid = body.get("property_id") or None
+        if pid and not row(conn, "SELECT id FROM properties WHERE id = ? AND investor_id = ?", (pid, body["investor_id"])):
+            raise HTTPException(422, "That property is not owned by this investor")
+        amt = float(body["amount"])
+        if amount_type == "pct":
+            if not pid:
+                raise HTTPException(422, "Pick a property to bill a percent of its rent")
+            rent = row(conn, """SELECT COALESCE(SUM(l.rent),0) r FROM leases l JOIN units u ON u.id = l.unit_id
+                                WHERE u.property_id = ? AND l.status = 'active'""", (pid,))["r"]
+            if not rent:
+                raise HTTPException(422, "That property has no active rent to take a percent of")
+            amt = round(rent * amt / 100, 2)
+        if amt <= 0:
+            raise HTTPException(422, "Amount must be more than $0")
+        cid = insert(conn, "investor_charges", {"investor_id": body["investor_id"], "property_id": pid,
+                                                "kind": body.get("kind", "other"), "description": body.get("description"),
+                                                "amount": amt, "due_date": body["due_date"], "pay_token": _new_token(),
+                                                "created_by": user["id"]})
+        return _inv_charge_for(conn, user, cid)
+
+
+@router.post("/investor-charges/{cid}/pay")
+def pay_investor_charge(cid: int, body: dict = Body(default={}), user=Depends(require_role("realtor", "investor"))):
+    with get_conn() as conn:
+        c = _inv_charge_for(conn, user, cid)
+        _record_payment(conn, "investor_payments", "investor_charges", c, body, user["id"])
+        return _inv_charge_for(conn, user, cid)
+
+
+@router.post("/investor-charges/{cid}/void")
+def void_investor_charge(cid: int, user=Depends(realtor)):
+    with get_conn() as conn:
+        _inv_charge_for(conn, user, cid)
+        update(conn, "investor_charges", cid, {"status": "void"})
+        return _inv_charge_for(conn, user, cid)
+
+
+@router.get("/investor-payments")
+def list_investor_payments(user=Depends(require_role("realtor", "investor"))):
+    with get_conn() as conn:
+        allowed = {c["id"]: c for c in _scoped_inv_charges(conn, user)}
+        pays = rows(conn, """SELECT pay.*, u.name AS paid_by_name FROM investor_payments pay
+                             LEFT JOIN users u ON u.id = pay.paid_by ORDER BY pay.paid_at DESC""")
+    return [{**p, "description": allowed[p["charge_id"]]["description"] or allowed[p["charge_id"]]["kind"],
+             "investor_name": allowed[p["charge_id"]]["investor_name"]} for p in pays if p["charge_id"] in allowed]
+
+
+def _record_payment(conn, pay_table, charge_table, c, body, paid_by):
+    if c["status"] in ("paid", "void"):
+        raise HTTPException(409, "This bill is already settled")
+    try:
+        amt = round(float(body.get("amount") or c["balance"]), 2)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Enter a valid amount")
+    if amt <= 0 or amt > c["balance"] + 0.001:
+        raise HTTPException(422, f"Pay between $0.01 and ${c['balance']:,.2f}")
+    insert(conn, pay_table, {"charge_id": c["id"], "amount": amt, "method": body.get("method", "ach"),
+                             "paid_by": paid_by, "reference": body.get("reference")})
+    update(conn, charge_table, c["id"], {"status": "paid" if amt >= c["balance"] - 0.001 else "partial"})
+
+
+# ---------------------------------------------------------------- public pay links (no login)
+def _bill_by_token(conn, token):
+    """A pay token points at a renter bill or an investor bill. Returns (kind, charge)."""
+    c = row(conn, f"{CHARGE_SQL} WHERE c.pay_token = ?", (token,))
+    if c:
+        kind = "renter"
+        c["payer"] = c["renter_name"]
+    else:
+        c = row(conn, f"{INV_CHARGE_SQL} WHERE c.pay_token = ?", (token,))
+        if not c:
+            raise HTTPException(404, "This payment link is not valid")
+        kind = "investor"
+        c["payer"] = c["investor_name"]
+        c["unit_name"] = None
+    c["balance"] = round(c["amount"] - c["paid"], 2)
+    c["overdue"] = c["status"] in ("due", "partial") and c["due_date"] < date.today().isoformat()
+    return kind, c
+
+
+@router.get("/public/pay/{token}")
+def public_bill(token: str):
+    with get_conn() as conn:
+        kind, c = _bill_by_token(conn, token)
+    # Show the first name only: anyone holding the link can see this page.
+    payer = c["payer"] if kind == "investor" else (c["payer"] or "").split(" ")[0]
+    return {"payer_type": kind, "payer": payer, "kind": c["kind"], "description": c["description"],
+            "amount": c["amount"], "paid": c["paid"], "balance": c["balance"], "due_date": c["due_date"],
+            "status": c["status"], "overdue": c["overdue"], "property_name": c["property_name"], "unit_name": c["unit_name"],
+            "bill_id": c["id"]}
+
+
+@router.post("/public/pay/{token}")
+def public_pay(token: str, body: dict = Body(default={})):
+    one_of(body.get("method", "ach"), ["ach", "card"], "method")
+    with get_conn() as conn:
+        kind, c = _bill_by_token(conn, token)
+        who = (body.get("name") or "").strip()
+        ref = f"Pay link{' · ' + who if who else ''}"
+        if kind == "renter":
+            _record_payment(conn, "payments", "charges", c, {**body, "reference": ref}, None)
+        else:
+            _record_payment(conn, "investor_payments", "investor_charges", c, {**body, "reference": ref}, None)
+    return public_bill(token)
 
 
 # ---------------------------------------------------------------- maintenance

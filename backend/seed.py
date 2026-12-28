@@ -257,3 +257,61 @@ def seed_marketing():
                                   "title": "Stabilized fourplex in Columbus (pocket listing)", "asking_price": 525000,
                                   "description": "Owner is weighing a sale. Share only with qualified buyers.",
                                   "public_token": secrets.token_urlsafe(9)})
+
+
+def seed_extras():
+    """Demo SSN, community, utilities and an investor bill. Runs once on a demo database without communities."""
+    import secrets
+    with get_conn() as conn:
+        if conn.execute("SELECT COUNT(*) FROM communities").fetchone()[0]:
+            return
+        r = conn.execute("SELECT id FROM users WHERE email = 'realtor@demo.com'").fetchone()
+        maple = conn.execute("SELECT * FROM properties WHERE name = 'Maple Duplex'").fetchone()
+        river = conn.execute("SELECT * FROM properties WHERE name = 'Riverside Fourplex'").fetchone()
+        if not (r and maple and river):
+            return
+        realtor = r["id"]
+        today = date.today()
+        conn.execute("UPDATE investors SET ssn = '123-45-6789' WHERE kind = 'individual' AND name = 'Ian Patel' AND ssn IS NULL")
+
+        cid = insert(conn, "communities", {
+            "name": "Ohio Small Multifamily", "city": "Columbus", "state": "OH", "created_by": realtor,
+            "description": "Lakeview Holdings' Ohio duplex and fourplex holdings, managed as one group.",
+            "amenities": "Off-street parking\nOn-site laundry (Riverside)"})
+        conn.execute("UPDATE properties SET community_id = ? WHERE id IN (?, ?)", (cid, maple["id"], river["id"]))
+        insert(conn, "communities", {
+            "name": "Brookside Commons HOA", "city": "Indianapolis", "state": "IN", "created_by": realtor,
+            "description": "Townhome and single-family HOA in north Indianapolis.", "hoa_name": "Brookside Commons HOA",
+            "hoa_contact": "Dana Whitfield (manager)", "hoa_phone": "(317) 555-0300", "hoa_email": "board@brookside.example",
+            "hoa_fee": 45, "hoa_fee_frequency": "monthly", "amenities": "Pool\nWalking trails\nPlayground",
+            "rules": "No short-term rentals under 30 days. Trash cans out of sight except pickup day."})
+
+        units = {u["name"]: u["id"] for u in conn.execute("SELECT * FROM units WHERE property_id = ?", (maple["id"],))}
+        for d in [
+            {"property_id": maple["id"], "utility_type": "water", "provider": "Cleveland Water", "account_number": "CW-448812",
+             "responsibility": "owner", "avg_monthly": 85, "phone": "(216) 664-3130"},
+            {"property_id": maple["id"], "utility_type": "trash", "provider": "City of Cleveland Waste", "responsibility": "owner",
+             "avg_monthly": 0, "notes": "Included in water/sewer bill"},
+            {"property_id": maple["id"], "unit_id": units.get("Unit A"), "utility_type": "electric", "provider": "FirstEnergy",
+             "responsibility": "renter", "avg_monthly": 95},
+            {"property_id": maple["id"], "unit_id": units.get("Unit B"), "utility_type": "electric", "provider": "FirstEnergy",
+             "responsibility": "renter", "avg_monthly": 90},
+            {"property_id": maple["id"], "utility_type": "gas", "provider": "Dominion Energy Ohio", "account_number": "DEO-10293",
+             "responsibility": "split", "avg_monthly": 120, "notes": "Shared boiler; owner pays, bills tenants 50% each in winter"},
+            {"property_id": river["id"], "utility_type": "water", "provider": "City of Columbus Utilities", "account_number": "COL-77120",
+             "responsibility": "owner", "avg_monthly": 210},
+            {"property_id": river["id"], "utility_type": "electric", "provider": "AEP Ohio", "responsibility": "renter",
+             "notes": "Each unit separately metered"},
+            {"property_id": river["id"], "utility_type": "internet", "provider": "Spectrum", "responsibility": "renter"},
+        ]:
+            insert(conn, "utilities", d)
+
+        if maple["investor_id"]:
+            insert(conn, "investor_charges", {
+                "investor_id": maple["investor_id"], "property_id": maple["id"], "kind": "repair",
+                "description": "Water heater replacement, Unit B", "amount": 1450, "due_date": (today + timedelta(days=10)).isoformat(),
+                "pay_token": secrets.token_urlsafe(12), "created_by": realtor})
+            insert(conn, "investor_charges", {
+                "investor_id": maple["investor_id"], "kind": "reserve", "description": "Q1 capital reserve top-up",
+                "amount": 2500, "due_date": (today - timedelta(days=5)).isoformat(),
+                "pay_token": secrets.token_urlsafe(12), "created_by": realtor})

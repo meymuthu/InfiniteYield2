@@ -1,6 +1,8 @@
 import { del, get, patch } from '../api.js';
 import { post } from '../api.js';
-import { badge, confirmBox, empty, esc, field, inp, modal, money, pct, sel, signClass, state, toast, usd } from '../ui.js';
+import { bindInvestorBills, investorBillModal, investorBillsTable } from './bills.js';
+import { docsCard } from './vault.js';
+import { badge, confirmBox, empty, esc, field, inp, modal, money, pct, sel, signClass, state, toast, usd, usd2 } from '../ui.js';
 
 const isRealtor = () => state.user.role === 'realtor';
 
@@ -30,7 +32,9 @@ async function investorModal(inv, done) {
     body: `<div class="form-grid">
       ${inv ? '' : field('Investor type', sel('kind', [['individual', 'Individual (one user)'], ['llc', 'LLC (one or more member users)']], 'individual'), 'full')}
       ${field('Legal / display name', inp('name', inv?.name, 'required placeholder="Lakeview Holdings LLC"'))}
-      ${field('EIN (LLC)', inp('ein', inv?.ein))}${field('Contact email', inp('email', inv?.email, 'type="email"'))}${field('Phone', inp('phone', inv?.phone))}
+      <label class="f" data-tax="individual">SSN (individual)${inp('ssn', inv?.ssn, 'placeholder="123-45-6789" inputmode="numeric" autocomplete="off" maxlength="11"')}</label>
+      <label class="f" data-tax="llc">EIN (LLC)${inp('ein', inv?.ein, 'placeholder="12-3456789" inputmode="numeric" autocomplete="off" maxlength="10"')}</label>
+      ${field('Contact email', inp('email', inv?.email, 'type="email"'))}${field('Phone', inp('phone', inv?.phone))}
       ${field('Notes', `<textarea name="notes">${esc(inv?.notes || '')}</textarea>`, 'full')}</div>
       <div class="row" style="margin:18px 0 8px"><h3>Users & ownership</h3><span class="spacer"></span><span class="small" id="pctTotal"></span></div>
       <p class="small muted" style="margin:0 0 10px">Each user gets a login and sees the properties assigned to this investor. New users start with the password <b>welcome123</b>.</p>
@@ -39,14 +43,22 @@ async function investorModal(inv, done) {
         ${users.length ? `<select id="addExisting" style="width:auto"><option value="">+ Add existing investor user…</option>${users.map((u) => `<option value="${u.id}">${esc(u.name)} (${esc(u.email)})</option>`).join('')}</select>` : ''}</div>`,
     submitLabel: inv ? 'Save' : 'Create investor',
     onSubmit: async (f, close) => {
-      const d = { name: f.name.value, ein: f.ein.value, email: f.email.value, phone: f.phone.value, notes: f.notes.value, members: readMembers(f) };
+      const k = inv ? inv.kind : f.kind.value;
+      const d = { name: f.name.value, email: f.email.value, phone: f.phone.value, notes: f.notes.value, members: readMembers(f) };
+      if (k === 'individual') d.ssn = f.ssn.value; else d.ein = f.ein.value;
       if (inv) await patch(`/investors/${inv.id}`, d);
       else await post('/investors', { ...d, kind: f.kind.value });
       close(); toast(inv ? 'Saved' : 'Investor created'); done?.();
     },
   });
   const kind = () => (inv ? inv.kind : form.kind.value);
+  const fmtTax = (el, ssn) => el.addEventListener('input', () => {
+    const v = el.value.replace(/\D/g, '').slice(0, 9);
+    el.value = ssn ? [v.slice(0, 3), v.slice(3, 5), v.slice(5)].filter(Boolean).join('-') : v.length > 2 ? `${v.slice(0, 2)}-${v.slice(2)}` : v;
+  });
+  fmtTax(form.ssn, true); fmtTax(form.ein, false);
   const draw = () => {
+    form.querySelectorAll('[data-tax]').forEach((l) => (l.hidden = l.dataset.tax !== kind()));
     form.querySelector('#mrows').innerHTML = members.map((m, i) => memberRow(m, i, users)).join('');
     const single = kind() === 'individual';
     form.querySelector('#addRow').hidden = single && members.length >= 1;
@@ -86,7 +98,7 @@ export async function renderList(page) {
       ${isRealtor() ? '<button class="btn primary" id="newInv">+ New investor</button>' : ''}</div>
     ${list.length ? `<div class="card"><div class="table-wrap"><table><tr><th>Investor</th><th>Type</th><th>Users</th><th class="r">Properties</th><th class="r">Portfolio value</th><th class="r">Equity</th><th class="r">Cash flow / mo</th></tr>
       ${list.map((i) => `<tr class="click" data-id="${i.id}"><td><b>${esc(i.name)}</b><div class="small muted">${esc(i.email || '')}</div></td>
-        <td>${i.kind === 'llc' ? badge('scheduled', 'LLC') : badge('normal', 'Individual')}</td>
+        <td>${i.kind === 'llc' ? badge('scheduled', 'LLC') : badge('normal', 'Individual')}<div class="small muted">${i.tax_id_masked ? `${i.tax_id_type} ${esc(i.tax_id_masked)}` : `No ${i.tax_id_type}`}</div></td>
         <td>${i.members.map((m) => `${esc(m.name)} <span class="muted small">${pct(m.ownership_pct, 0)}</span>`).join('<br>')}</td>
         <td class="r">${i.totals.properties}</td><td class="r">${usd(i.totals.portfolio_value)}</td><td class="r">${usd(i.totals.equity)}</td>
         <td class="r ${signClass(i.totals.monthly_cash_flow)}">${usd(i.totals.monthly_cash_flow)}</td></tr>`).join('')}</table></div></div>`
@@ -98,12 +110,13 @@ export async function renderList(page) {
 }
 
 export async function renderDetail(page, id) {
-  const inv = await get(`/investors/${id}`);
+  const [inv, bills] = await Promise.all([get(`/investors/${id}`), get(`/investor-charges?investor_id=${id}`)]);
+  const openBills = bills.filter((c) => ['due', 'partial'].includes(c.status));
   const t = inv.totals;
   const rentTotal = inv.properties.reduce((s, p) => s + p.statement.scheduled_rent, 0);
   page.innerHTML = `<div class="page-head"><div><div class="small muted"><a href="#/investors">${isRealtor() ? 'Investors' : 'My entities'}</a> /</div>
       <div class="row"><h1>${esc(inv.name)}</h1>${inv.kind === 'llc' ? badge('scheduled', 'LLC') : badge('normal', 'Individual')}</div>
-      <p>${[inv.ein && 'EIN ' + inv.ein, inv.email, inv.phone].filter(Boolean).map(esc).join(' · ')}</p></div>
+      <p>${[inv.tax_id_masked && `${inv.tax_id_type} ${inv.tax_id_masked}`, inv.email, inv.phone].filter(Boolean).map(esc).join(' · ')}</p></div>
       ${isRealtor() ? '<div class="row"><button class="btn" id="edit">Edit & ownership</button><button class="btn danger" id="del">Delete</button></div>' : ''}</div>
     <div class="grid g4" style="margin-bottom:16px">
       <div class="card stat"><div class="label">Properties</div><div class="value">${t.properties}</div></div>
@@ -122,8 +135,15 @@ export async function renderDetail(page, id) {
           <td class="r ${signClass(p.statement.cash_flow)}">${money(p.statement.cash_flow, p.statement.scheduled_rent)}</td>
           ${isRealtor() ? `<td class="r"><button class="btn ghost sm" data-unassign="${p.id}">Unassign</button></td>` : ''}</tr>`).join('')}</table></div>`
           : empty('⌂', 'No properties assigned yet.')}</div></div>
+    <div class="card" style="margin-top:16px"><div class="card-head"><div><h3>Bills to ${isRealtor() ? 'this investor' : 'you'}</h3>
+        <div class="small muted">${openBills.length ? `${openBills.length} open · ${usd2(openBills.reduce((s, c) => s + c.balance, 0))} due` : 'Nothing due'}</div></div>
+        ${isRealtor() ? '<button class="btn sm primary" id="billInv">+ Bill investor</button>' : ''}</div><div id="ibills">${investorBillsTable(bills, { showInvestor: false })}</div></div>
+    <div id="docs" style="margin-top:16px"></div>
     ${inv.notes ? `<div class="card card-pad" style="margin-top:16px"><h3>Notes</h3><p class="muted" style="margin:6px 0 0">${esc(inv.notes)}</p></div>` : ''}`;
   const again = () => renderDetail(page, id);
+  bindInvestorBills(page.querySelector('#ibills'), bills, again);
+  page.querySelector('#billInv')?.addEventListener('click', () => investorBillModal(inv.id, again));
+  await docsCard(page.querySelector('#docs'), { investor_id: inv.id }, { title: 'Entity documents' });
   page.querySelector('#edit')?.addEventListener('click', () => investorModal(inv, again));
   page.querySelector('#del')?.addEventListener('click', async () => {
     if (await confirmBox(`Delete ${inv.name}? Its properties become unassigned; user accounts are kept.`, 'Delete investor')) { await del(`/investors/${inv.id}`); location.hash = '#/investors'; }

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS investors (
     name TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('individual','llc')),
     ein TEXT,
+    ssn TEXT,
     email TEXT,
     phone TEXT,
     notes TEXT,
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS properties (
     mortgage_payment REAL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('prospect','active','sold')),
     investor_id INTEGER REFERENCES investors(id) ON DELETE SET NULL,
+    community_id INTEGER REFERENCES communities(id) ON DELETE SET NULL,
     realtor_id INTEGER NOT NULL REFERENCES users(id),
     image_url TEXT,
     notes TEXT,
@@ -123,6 +125,7 @@ CREATE TABLE IF NOT EXISTS charges (
     amount REAL NOT NULL,
     due_date TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'due' CHECK (status IN ('due','paid','partial','void')),
+    pay_token TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -241,6 +244,85 @@ CREATE TABLE IF NOT EXISTS listing_inquiries (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- A community groups properties (a subdivision, HOA, complex or neighborhood).
+CREATE TABLE IF NOT EXISTS communities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    city TEXT,
+    state TEXT,
+    zip TEXT,
+    description TEXT,
+    hoa_name TEXT,
+    hoa_contact TEXT,
+    hoa_phone TEXT,
+    hoa_email TEXT,
+    hoa_fee REAL,
+    hoa_fee_frequency TEXT NOT NULL DEFAULT 'monthly' CHECK (hoa_fee_frequency IN ('monthly','quarterly','annual')),
+    amenities TEXT,
+    rules TEXT,
+    created_by INTEGER REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Bills the realtor sends to an investor entity (management fees, repairs, HOA, reserves, ...).
+CREATE TABLE IF NOT EXISTS investor_charges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    investor_id INTEGER NOT NULL REFERENCES investors(id) ON DELETE CASCADE,
+    property_id INTEGER REFERENCES properties(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL DEFAULT 'other',
+    description TEXT,
+    amount REAL NOT NULL,
+    due_date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'due' CHECK (status IN ('due','paid','partial','void')),
+    pay_token TEXT UNIQUE,
+    created_by INTEGER REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS investor_payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    charge_id INTEGER NOT NULL REFERENCES investor_charges(id) ON DELETE CASCADE,
+    amount REAL NOT NULL,
+    method TEXT NOT NULL DEFAULT 'ach',
+    paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+    paid_by INTEGER REFERENCES users(id),
+    reference TEXT
+);
+
+-- Utility accounts serving a property (or one unit of it), and who pays each.
+CREATE TABLE IF NOT EXISTS utilities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    property_id INTEGER NOT NULL REFERENCES properties(id) ON DELETE CASCADE,
+    unit_id INTEGER REFERENCES units(id) ON DELETE SET NULL,
+    utility_type TEXT NOT NULL,
+    provider TEXT,
+    account_number TEXT,
+    responsibility TEXT NOT NULL DEFAULT 'owner' CHECK (responsibility IN ('owner','renter','split')),
+    avg_monthly REAL,
+    phone TEXT,
+    website TEXT,
+    notes TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Document vault. Files live in data/vault; a document can be linked to a property, investor or community.
+CREATE TABLE IF NOT EXISTS documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'other',
+    filename TEXT NOT NULL,
+    content_type TEXT,
+    size INTEGER NOT NULL DEFAULT 0,
+    stored_name TEXT NOT NULL,
+    property_id INTEGER REFERENCES properties(id) ON DELETE CASCADE,
+    investor_id INTEGER REFERENCES investors(id) ON DELETE CASCADE,
+    community_id INTEGER REFERENCES communities(id) ON DELETE CASCADE,
+    share_with_renters INTEGER NOT NULL DEFAULT 0,
+    notes TEXT,
+    uploaded_by INTEGER REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS announcements (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     property_id INTEGER REFERENCES properties(id) ON DELETE CASCADE,
@@ -273,9 +355,22 @@ def get_conn():
         conn.close()
 
 
+# Columns added after the first release; ALTER them into databases created earlier.
+MIGRATIONS = [
+    ("investors", "ssn", "TEXT"),
+    ("properties", "community_id", "INTEGER REFERENCES communities(id) ON DELETE SET NULL"),
+    ("charges", "pay_token", "TEXT"),
+]
+
+
 def init_db():
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        for table, col, decl in MIGRATIONS:
+            have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if col not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_charges_pay_token ON charges(pay_token)")
 
 
 def rows(conn, sql, params=()):

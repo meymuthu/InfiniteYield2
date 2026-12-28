@@ -1,11 +1,12 @@
 import { del, get, patch, post } from '../api.js';
 import { amountInput, badge, confirmBox, empty, esc, field, fmtDate, formData, inp, modal, money, pct, propGradient, sel, signClass, state, title, toast, usd, usd2 } from '../ui.js';
 import { newRequestModal } from './maintenance.js';
+import { docsCard } from './vault.js';
 
 const TYPES = [['single_family', 'Single family'], ['duplex', 'Duplex'], ['multi_family', 'Multi-family'], ['condo', 'Condo'], ['townhouse', 'Townhouse']];
 const isRealtor = () => state.user.role === 'realtor';
 
-function propertyForm(p = {}, investors = []) {
+function propertyForm(p = {}, investors = [], communities = []) {
   return `<div class="form-grid">
     ${field('Name', inp('name', p.name, 'required placeholder="Maple Duplex"'), 'full')}
     ${field('Street address', inp('address', p.address, 'required'), 'full')}
@@ -17,16 +18,17 @@ function propertyForm(p = {}, investors = []) {
     ${field('Current value', inp('current_value', p.current_value, 'type="number" step="any"'))}${field('Loan balance', inp('loan_balance', p.loan_balance, 'type="number" step="any"'))}
     ${field('Mortgage payment / mo', inp('mortgage_payment', p.mortgage_payment, 'type="number" step="any"'))}${field('Year built', inp('year_built', p.year_built, 'type="number"'))}
     ${field('Square feet', inp('sqft', p.sqft, 'type="number"'))}
+    ${field('Community', sel('community_id', [['', 'None'], ...communities.map((c) => [c.id, c.name])], p.community_id))}
     ${field('Notes', `<textarea name="notes">${esc(p.notes || '')}</textarea>`, 'full')}</div>`;
 }
 
-const clean = (d) => { Object.keys(d).forEach((k) => { if (d[k] === '') d[k] = null; }); if (d.investor_id) d.investor_id = +d.investor_id; return d; };
+const clean = (d) => { Object.keys(d).forEach((k) => { if (d[k] === '') d[k] = null; }); if (d.investor_id) d.investor_id = +d.investor_id; if (d.community_id) d.community_id = +d.community_id; return d; };
 
 async function addPropertyModal() {
-  const investors = await get('/investors');
+  const [investors, communities] = await Promise.all([get('/investors'), get('/communities')]);
   modal({
     title: 'Add property', wide: true,
-    body: propertyForm({}, investors) + `<h3 style="margin:18px 0 10px">First unit</h3><div class="form-grid">
+    body: propertyForm({}, investors, communities) + `<h3 style="margin:18px 0 10px">First unit</h3><div class="form-grid">
       ${field('Beds', inp('beds', 3, 'type="number" step="any"'))}${field('Baths', inp('baths', 2, 'type="number" step="any"'))}
       ${field('Market rent / mo', inp('market_rent', '', 'type="number" step="any"'))}</div>
       <p class="small muted">Add more units for multi-family after saving. Default expenses (tax, insurance, management…) can be added on the Expenses tab.</p>`,
@@ -82,9 +84,9 @@ export async function renderDetail(page, id, tab = 'overview') {
   if (state.user.role === 'renter') { location.hash = '#/lease'; return; }
   const s = p.statement;
   const tabs = [['overview', 'Overview'], ['units', `Units & leases (${p.units.length})`], ['expenses', `Expenses (${p.expenses.length})`],
-    ['bills', 'Rent roll'], ['maintenance', `Maintenance${p.maintenance_open ? ` (${p.maintenance_open})` : ''}`], ['ownership', 'Ownership']];
+    ['utilities', 'Utilities'], ['bills', 'Rent roll'], ['maintenance', `Maintenance${p.maintenance_open ? ` (${p.maintenance_open})` : ''}`], ['documents', 'Documents'], ['ownership', 'Ownership']];
   page.innerHTML = `<div class="page-head"><div><div class="small muted"><a href="#/properties">Properties</a> /</div>
-      <div class="row"><h1>${esc(p.name)}</h1>${badge(p.status)}</div><p>${esc(p.address)}, ${esc(p.city)}, ${esc(p.state)} ${esc(p.zip || '')} · ${esc(title(p.property_type))}${p.year_built ? ` · built ${p.year_built}` : ''}${p.sqft ? ` · ${p.sqft.toLocaleString()} sq ft` : ''}</p></div>
+      <div class="row"><h1>${esc(p.name)}</h1>${badge(p.status)}</div><p>${esc(p.address)}, ${esc(p.city)}, ${esc(p.state)} ${esc(p.zip || '')} · ${esc(title(p.property_type))}${p.year_built ? ` · built ${p.year_built}` : ''}${p.sqft ? ` · ${p.sqft.toLocaleString()} sq ft` : ''}${p.community_id ? ` · <a href="#/communities/${p.community_id}">▣ ${esc(p.community_name)}</a>` : ''}</p></div>
       <div class="row">${isRealtor() ? '<button class="btn" id="editP">Edit</button><button class="btn danger" id="delP">Delete</button>' : ''}<button class="btn primary" id="newReq">⚒ Work order</button></div></div>
     <div class="grid g4" style="margin-bottom:16px">
       <div class="card stat"><div class="label">Scheduled rent / mo</div><div class="value">${usd(s.scheduled_rent)}</div><div class="sub">Market ${usd(s.market_rent)} · ${pct(s.occupancy_pct, 0)} occupied</div></div>
@@ -96,8 +98,8 @@ export async function renderDetail(page, id, tab = 'overview') {
   page.querySelectorAll('[data-tab]').forEach((b) => (b.onclick = () => renderDetail(page, id, b.dataset.tab)));
   page.querySelector('#newReq').onclick = () => newRequestModal(p);
   page.querySelector('#editP')?.addEventListener('click', async () => {
-    const investors = await get('/investors');
-    modal({ title: 'Edit property', wide: true, body: propertyForm(p, investors),
+    const [investors, communities] = await Promise.all([get('/investors'), get('/communities')]);
+    modal({ title: 'Edit property', wide: true, body: propertyForm(p, investors, communities),
       onSubmit: async (f, close) => { await patch(`/properties/${p.id}`, clean(formData(f))); close(); toast('Saved'); renderDetail(page, id, tab); } });
   });
   page.querySelector('#delP')?.addEventListener('click', async () => {
@@ -107,7 +109,7 @@ export async function renderDetail(page, id, tab = 'overview') {
   });
   const body = page.querySelector('#tabBody');
   const rerender = (t = tab) => renderDetail(page, id, t);
-  await ({ overview, units: unitsTab, expenses: expensesTab, bills: billsTab, maintenance: maintTab, ownership: ownershipTab }[tab])(body, p, rerender);
+  await ({ overview, units: unitsTab, expenses: expensesTab, utilities: utilitiesTab, bills: billsTab, maintenance: maintTab, documents: documentsTab, ownership: ownershipTab }[tab])(body, p, rerender);
 }
 
 function overview(el, p) {
@@ -250,6 +252,68 @@ function expenseModal(pid, e, done) {
   });
 }
 
+/* ------------------------------------------------------------------ utilities */
+const UTIL_TYPES = [['electric', 'Electric'], ['gas', 'Gas'], ['water', 'Water'], ['sewer', 'Sewer'], ['trash', 'Trash'], ['recycling', 'Recycling'],
+  ['internet', 'Internet'], ['cable_tv', 'Cable / TV'], ['propane', 'Propane'], ['heating_oil', 'Heating oil'], ['solar', 'Solar'], ['security', 'Security / alarm'], ['other', 'Other']];
+const UTIL_ICON = { electric: '⚡', gas: '🔥', water: '💧', sewer: '≈', trash: '🗑', recycling: '♻', internet: '⌁', cable_tv: '▭', propane: '🔥', heating_oil: '🛢', solar: '☀', security: '🔒', other: '•' };
+const PAYS = { owner: ['info', 'Owner pays'], renter: ['good', 'Renter pays'], split: ['warn', 'Split'] };
+const utilLabel = (t) => (UTIL_TYPES.find(([k]) => k === t) || [t, title(t)])[1];
+
+export function utilitiesTable(list, { actions = false, showAccount = true } = {}) {
+  if (!list.length) return empty('⚡', 'No utilities on file.');
+  return `<div class="table-wrap"><table><tr><th>Utility</th><th>Provider</th><th>Serves</th><th>Who pays</th>${showAccount ? '<th>Account #</th>' : ''}<th class="r">Avg / month</th><th>Contact</th>${actions ? '<th></th>' : ''}</tr>
+    ${list.map((u) => `<tr><td><b>${UTIL_ICON[u.utility_type] || '•'} ${esc(utilLabel(u.utility_type))}</b>${u.notes ? `<div class="small muted">${esc(u.notes)}</div>` : ''}</td>
+      <td>${esc(u.provider || '—')}</td><td>${u.unit_name ? esc(u.unit_name) : '<span class="muted">Whole property</span>'}</td>
+      <td>${badge(PAYS[u.responsibility][0], PAYS[u.responsibility][1])}</td>${showAccount ? `<td class="small">${esc(u.account_number || '—')}</td>` : ''}
+      <td class="r">${u.avg_monthly != null ? usd(u.avg_monthly) : '—'}</td>
+      <td class="small">${[u.phone && esc(u.phone), u.website && `<a href="${esc(/^https?:/i.test(u.website) ? u.website : 'https://' + u.website)}" target="_blank" rel="noopener">Website ↗</a>`].filter(Boolean).join('<br>') || '—'}</td>
+      ${actions ? `<td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-editut="${u.id}">Edit</button><button class="btn ghost sm danger" data-delut="${u.id}" aria-label="Delete">✕</button></td>` : ''}</tr>`).join('')}</table></div>`;
+}
+
+async function utilitiesTab(el, p, rerender) {
+  const list = await get(`/properties/${p.id}/utilities`);
+  const canEdit = state.user.role !== 'renter';
+  const owner = list.filter((u) => u.responsibility !== 'renter').reduce((s, u) => s + (u.avg_monthly || 0) * (u.responsibility === 'split' ? 0.5 : 1), 0);
+  const tracked = new Set(p.expenses.filter((e) => e.frequency !== 'one_time').map((e) => e.category.toLowerCase()));
+  el.innerHTML = `<div class="grid g3" style="margin-bottom:16px">
+      <div class="card stat"><div class="label">Utility accounts</div><div class="value">${list.length}</div><div class="sub">${list.filter((u) => u.responsibility === 'renter').length} paid by renters</div></div>
+      <div class="card stat"><div class="label">Owner-paid, avg / mo</div><div class="value">${usd(owner)}</div><div class="sub">Split accounts counted at 50%</div></div>
+      <div class="card stat"><div class="label">In expenses?</div><div class="value" style="font-size:15px;line-height:1.5">${['water', 'electric', 'gas', 'trash'].filter((t) => list.some((u) => u.utility_type === t && u.responsibility !== 'renter'))
+        .map((t) => `${utilLabel(t)} ${[...tracked].some((c) => c.includes(t)) ? '<span class="pos">✓</span>' : '<span class="muted">— not in Expenses</span>'}`).join('<br>') || '<span class="muted small">No owner-paid utilities</span>'}</div></div></div>
+    <div class="card"><div class="card-head"><div><h3>Utilities</h3><div class="small muted">Providers, account numbers and who pays each service</div></div>
+      ${canEdit ? '<button class="btn sm primary" id="addUt">+ Add utility</button>' : ''}</div>${utilitiesTable(list, { actions: canEdit })}</div>`;
+  const again = () => rerender('utilities');
+  el.querySelector('#addUt')?.addEventListener('click', () => utilityModal(p, null, again));
+  el.querySelectorAll('[data-editut]').forEach((b) => (b.onclick = () => utilityModal(p, list.find((u) => u.id === +b.dataset.editut), again)));
+  el.querySelectorAll('[data-delut]').forEach((b) => (b.onclick = async () => {
+    if (await confirmBox('Remove this utility account?', 'Remove')) { await del(`/utilities/${b.dataset.delut}`); again(); }
+  }));
+}
+
+function utilityModal(p, u, done) {
+  modal({
+    title: u ? `Edit ${utilLabel(u.utility_type)}` : 'Add utility', wide: true,
+    body: `<div class="form-grid">
+      ${field('Utility', sel('utility_type', UTIL_TYPES, u?.utility_type || 'electric'))}${field('Provider', inp('provider', u?.provider, 'placeholder="e.g. AEP Ohio"'))}
+      ${field('Serves', sel('unit_id', [['', 'Whole property'], ...p.units.map((x) => [x.id, x.name])], u?.unit_id ?? ''))}
+      ${field('Who pays', sel('responsibility', [['owner', 'Owner pays'], ['renter', 'Renter pays'], ['split', 'Split (owner & renter)']], u?.responsibility || 'owner'))}
+      ${field('Account number', inp('account_number', u?.account_number, 'autocomplete="off"'))}${field('Average per month ($)', inp('avg_monthly', u?.avg_monthly, 'type="number" step="any" min="0"'))}
+      ${field('Provider phone', inp('phone', u?.phone))}${field('Website', inp('website', u?.website, 'placeholder="aep.com"'))}
+      ${field('Notes', inp('notes', u?.notes, 'placeholder="Meter location, shut-off, transfer instructions…"'), 'full')}</div>
+      <p class="small muted">Renters see the services for their unit and who pays. Account numbers and costs of owner-paid services stay hidden from them.</p>`,
+    onSubmit: async (f, close) => {
+      const d = formData(f);
+      d.unit_id = d.unit_id ? +d.unit_id : null;
+      if (u) await patch(`/utilities/${u.id}`, d); else await post(`/properties/${p.id}/utilities`, d);
+      close(); toast('Saved'); done();
+    },
+  });
+}
+
+async function documentsTab(el, p) {
+  await docsCard(el, { property_id: p.id }, { title: `Documents for ${p.name}` });
+}
+
 async function billsTab(el, p) {
   const charges = await get(`/charges?property_id=${p.id}`);
   const { billsTable } = await import('./bills.js');
@@ -265,7 +329,7 @@ async function maintTab(el, p) {
 async function ownershipTab(el, p, rerender) {
   const inv = p.investor;
   el.innerHTML = `<div class="grid g2"><div class="card"><div class="card-head"><h3>Owning investor</h3>${isRealtor() ? '<button class="btn sm" id="assign">Change</button>' : ''}</div>
-    ${inv ? `<div class="card-pad"><a href="#/investors/${inv.id}"><h2>${esc(inv.name)}</h2></a><div class="muted">${inv.kind === 'llc' ? `LLC${inv.ein ? ' · EIN ' + esc(inv.ein) : ''}` : 'Individual investor'}</div></div>
+    ${inv ? `<div class="card-pad"><a href="#/investors/${inv.id}"><h2>${esc(inv.name)}</h2></a><div class="muted">${inv.kind === 'llc' ? 'LLC' : 'Individual investor'}${inv.tax_id_masked ? ` · ${inv.tax_id_type} ${esc(inv.tax_id_masked)}` : ''}</div></div>
       <div class="table-wrap"><table><tr><th>Member</th><th class="r">Ownership</th><th class="r">Share of cash flow / mo</th></tr>
       ${inv.members.map((m) => `<tr><td><b>${esc(m.name)}</b><div class="small muted">${esc(m.title || '')} ${esc(m.email)}</div></td><td class="r">${pct(m.ownership_pct, 1)}</td>
         <td class="r ${signClass(m.monthly_share)}">${money(m.monthly_share, p.statement.scheduled_rent, { digits: 2 })}</td></tr>`).join('')}</table></div>`
@@ -295,5 +359,9 @@ export async function renderLease(page) {
       <tr><td>Monthly rent</td><td class="r"><b>${usd2(l.rent)}</b></td></tr><tr><td>Due</td><td class="r">Day ${l.due_day} of each month</td></tr>
       <tr><td>Grace period</td><td class="r">${l.grace_days} days</td></tr>
       <tr><td>Late fee</td><td class="r">${l.late_fee_value ? (l.late_fee_type === 'pct' ? `${l.late_fee_value}% of rent (${usd2(l.rent * l.late_fee_value / 100)})` : usd2(l.late_fee_value)) : 'None'}</td></tr>
-      <tr><td>Security deposit</td><td class="r">${usd2(l.deposit)}</td></tr></table></div></div></div>`;
+      <tr><td>Security deposit</td><td class="r">${usd2(l.deposit)}</td></tr></table></div></div></div>
+    <div class="card" style="margin-top:16px"><div class="card-head"><div><h3>Utilities</h3><div class="small muted">Who to call to set up or transfer service</div></div></div><div id="utl"></div></div>
+    <div id="docs" style="margin-top:16px"></div>`;
+  const [utils] = await Promise.all([get(`/properties/${p.id}/utilities`), docsCard(page.querySelector('#docs'), { property_id: p.id }, { title: 'Shared documents', canUpload: false })]);
+  page.querySelector('#utl').innerHTML = utilitiesTable(utils, { showAccount: false });
 }

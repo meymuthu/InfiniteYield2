@@ -7,7 +7,7 @@ from .auth import (create_session, current_user, hash_password, investor_ids_for
                    require_role, verify_password, visible_property_ids)
 from .db import get_conn, insert, row, rows, update
 from .finance import property_statement
-from .util import need, one_of, pick
+from .util import need, one_of, pick, tax_id, tax_view
 
 router = APIRouter(prefix="/api")
 realtor = require_role("realtor")
@@ -38,6 +38,8 @@ def me(user=Depends(current_user)):
         user = dict(user)
         user["investors"] = rows(conn, """SELECT i.*, m.ownership_pct, m.title FROM investor_members m
                                           JOIN investors i ON i.id = m.investor_id WHERE m.user_id = ?""", (user["id"],))
+        for inv in user["investors"]:
+            tax_view(inv)
     user.pop("token", None)
     return user
 
@@ -108,7 +110,9 @@ def list_renters(user=Depends(require_role("realtor", "investor"))):
 
 
 # ---------------------------------------------------------------- investors
-def _investor_detail(conn, inv: dict) -> dict:
+def _investor_detail(conn, inv: dict, reveal: bool = False) -> dict:
+    """reveal=True keeps the full SSN (realtor viewing one investor); otherwise it is masked."""
+    tax_view(inv, reveal)
     inv["members"] = rows(conn, """SELECT u.id, u.name, u.email, u.phone, m.ownership_pct, m.title
                                    FROM investor_members m JOIN users u ON u.id = m.user_id
                                    WHERE m.investor_id = ? ORDER BY m.ownership_pct DESC""", (inv["id"],))
@@ -154,7 +158,7 @@ def get_investor(inv_id: int, user=Depends(require_role("realtor", "investor")))
         inv = row(conn, "SELECT * FROM investors WHERE id = ?", (inv_id,))
         if not inv:
             raise HTTPException(404, "Investor not found")
-        return _investor_detail(conn, inv)
+        return _investor_detail(conn, inv, reveal=user["role"] == "realtor")
 
 
 @router.post("/investors")
@@ -170,12 +174,19 @@ def create_investor(body: dict = Body(...), user=Depends(realtor)):
     if body["kind"] == "individual":
         members[0]["ownership_pct"] = 100
     _check_pct(members)
+    data = {**pick(body, ["name", "kind", "email", "phone", "notes"]), **_tax_fields(body, body["kind"])}
     with get_conn() as conn:
-        inv_id = insert(conn, "investors", {**pick(body, ["name", "kind", "ein", "email", "phone", "notes"]),
-                                            "created_by": user["id"]})
+        inv_id = insert(conn, "investors", {**data, "created_by": user["id"]})
         for m in members:
             _add_member(conn, inv_id, m, user["id"])
-        return _investor_detail(conn, row(conn, "SELECT * FROM investors WHERE id = ?", (inv_id,)))
+        return _investor_detail(conn, row(conn, "SELECT * FROM investors WHERE id = ?", (inv_id,)), reveal=True)
+
+
+def _tax_fields(body: dict, kind: str) -> dict:
+    """Individuals carry an SSN, LLCs an EIN; the other one is cleared."""
+    if kind == "individual":
+        return {"ssn": tax_id(body.get("ssn"), "ssn"), "ein": None} if "ssn" in body else {"ein": None}
+    return {"ein": tax_id(body.get("ein"), "ein"), "ssn": None} if "ein" in body else {"ssn": None}
 
 
 def _check_pct(members):
@@ -199,14 +210,17 @@ def _add_member(conn, inv_id, m, creator_id):
 @router.patch("/investors/{inv_id}")
 def edit_investor(inv_id: int, body: dict = Body(...), user=Depends(realtor)):
     with get_conn() as conn:
-        update(conn, "investors", inv_id, pick(body, ["name", "ein", "email", "phone", "notes"]))
+        inv = row(conn, "SELECT kind FROM investors WHERE id = ?", (inv_id,))
+        if not inv:
+            raise HTTPException(404, "Investor not found")
+        update(conn, "investors", inv_id, {**pick(body, ["name", "email", "phone", "notes"]), **_tax_fields(body, inv["kind"])})
         if "members" in body:  # full replacement of ownership split
             members = body["members"]
             _check_pct(members)
             conn.execute("DELETE FROM investor_members WHERE investor_id = ?", (inv_id,))
             for m in members:
                 _add_member(conn, inv_id, m, user["id"])
-        return _investor_detail(conn, row(conn, "SELECT * FROM investors WHERE id = ?", (inv_id,)))
+        return _investor_detail(conn, row(conn, "SELECT * FROM investors WHERE id = ?", (inv_id,)), reveal=True)
 
 
 @router.delete("/investors/{inv_id}")

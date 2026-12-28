@@ -216,3 +216,7 @@ textarea { min-height: 80px; resize: vertical; }
 .input-unit input { flex: 1; min-width: 64px; }
 .input-unit select { flex: none; width: 56px; padding-left: 6px; padding-right: 2px; }
 .exp-sub { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) 84px; }
+
+/* ---------- public pay page ---------- */
+.pay-wrap { max-width: 640px; margin: 0 auto; }
+@media (max-width: 600px) { .pay-wrap .kv { grid-template-columns: 1fr 1fr !important; } }

@@ -9,21 +9,24 @@ import * as bills from './views/bills.js';
 import * as maintenance from './views/maintenance.js';
 import * as settings from './views/settings.js';
 import * as marketing from './views/marketing.js';
+import * as communities from './views/communities.js';
+import * as vault from './views/vault.js';
+import { renderPay } from './views/pay.js';
 
 const NAV = {
   realtor: [
     ['Overview'], ['#/', '▦', 'Dashboard'], ['#/analyzer', '◎', 'Deal analyzer'],
-    ['Manage'], ['#/properties', '⌂', 'Properties'], ['#/investors', '◆', 'Investors'], ['#/renters', '☺', 'Renters & leases'],
-    ['Operations'], ['#/bills', '$', 'Bills & payments'], ['#/maintenance', '⚒', 'Maintenance'],
+    ['Manage'], ['#/properties', '⌂', 'Properties'], ['#/communities', '▣', 'Communities'], ['#/investors', '◆', 'Investors'], ['#/renters', '☺', 'Renters & leases'],
+    ['Operations'], ['#/bills', '$', 'Bills & payments'], ['#/maintenance', '⚒', 'Maintenance'], ['#/vault', '🔒', 'Vault'],
     ['Marketing'], ['#/marketing', '📣', 'Marketing'],
   ],
   investor: [
     ['Overview'], ['#/', '▦', 'Dashboard'], ['#/opportunities', '📣', 'Opportunities'], ['#/analyzer', '◎', 'Deal analyzer'],
-    ['Portfolio'], ['#/properties', '⌂', 'My properties'], ['#/investors', '◆', 'My entities'], ['#/renters', '☺', 'Renters'],
-    ['Operations'], ['#/bills', '$', 'Rent roll & bills'], ['#/maintenance', '⚒', 'Maintenance'],
+    ['Portfolio'], ['#/properties', '⌂', 'My properties'], ['#/communities', '▣', 'Communities'], ['#/investors', '◆', 'My entities'], ['#/renters', '☺', 'Renters'],
+    ['Operations'], ['#/bills', '$', 'Rent roll & bills'], ['#/maintenance', '⚒', 'Maintenance'], ['#/vault', '🔒', 'Vault'],
   ],
   renter: [
-    ['Home'], ['#/', '▦', 'Home'], ['#/bills', '$', 'Pay & bills'], ['#/maintenance', '⚒', 'Maintenance'], ['#/lease', '▤', 'My lease'],
+    ['Home'], ['#/', '▦', 'Home'], ['#/bills', '$', 'Pay & bills'], ['#/maintenance', '⚒', 'Maintenance'], ['#/lease', '▤', 'My lease'], ['#/vault', '▢', 'Documents'],
   ],
 };
 
@@ -40,6 +43,9 @@ const ROUTES = [
   [/^#\/maintenance$/, maintenance.renderList],
   [/^#\/maintenance\/(\d+)$/, maintenance.renderDetail],
   [/^#\/settings$/, settings.render],
+  [/^#\/communities$/, communities.renderList],
+  [/^#\/communities\/(\d+)$/, communities.renderDetail],
+  [/^#\/vault$/, vault.render],
   [/^#\/marketing$/, marketing.renderList],
   [/^#\/marketing\/(\d+)$/, marketing.renderDetail],
   [/^#\/opportunities$/, marketing.renderOpportunities],
@@ -152,10 +158,19 @@ async function route() {
 export const refresh = route;
 
 const publicToken = () => (location.hash.match(/^#\/l\/([\w-]+)$/) || [])[1];
+const payToken = () => (location.hash.match(/^#\/p\/([\w-]+)$/) || [])[1];
+
+/** Public pages (rental listings, pay links) need no login. Returns true when one was shown. */
+function publicPage() {
+  if (publicToken()) { marketing.renderPublic(root, publicToken()); return true; }
+  if (payToken()) { renderPay(root, payToken()); return true; }
+  return false;
+}
+let shownPublic = false;
 
 async function boot() {
-  // Public rental listing pages need no login.
-  if (publicToken()) { marketing.renderPublic(root, publicToken()); return; }
+  shownPublic = publicPage();
+  if (shownPublic) return;
   if (!getToken()) { renderLogin(); return; }
   try {
     state.user = await get('/me');
@@ -165,5 +180,10 @@ async function boot() {
   route();
 }
 
-window.addEventListener('hashchange', () => (publicToken() ? marketing.renderPublic(root, publicToken()) : state.user ? route() : null));
+window.addEventListener('hashchange', () => {
+  if (publicPage()) { shownPublic = true; return; }
+  // Leaving a public page: the app shell is gone, so boot again.
+  if (shownPublic) { shownPublic = false; boot(); return; }
+  if (state.user) route();
+});
 boot();
